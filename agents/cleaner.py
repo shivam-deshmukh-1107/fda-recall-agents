@@ -16,7 +16,8 @@ What "clean" means here, and why (each rule serves the research question):
   7. Optional text fields: trimmed, and placeholder values ("", "N/A") become NULL.
      recall_initiation_date is parsed but an invalid one only becomes NULL (not needed for the question).
 Rejected rows are kept in clean.rejected_recalls with the reason, so data loss is visible.
-The table is rebuilt in one transaction, so a failure never leaves it half written.
+This run's slice is replaced in one transaction, so a failure never leaves it half written
+and other runs' snapshots are never touched.
 """
 import hashlib
 import logging
@@ -89,19 +90,22 @@ def clean_record(rec: dict) -> tuple[dict | None, str | None]:
 
 def run(pipeline_run_id: int) -> int:
     with connect(autocommit=True) as conn:
-        raw = conn.execute("SELECT recall_number, payload FROM raw.drug_enforcement").fetchall()
+        raw = conn.execute("SELECT recall_number, payload FROM raw.drug_enforcement WHERE pipeline_run_id = %s",
+                           (pipeline_run_id,)).fetchall()
         if not raw:
-            raise RuntimeError("raw.drug_enforcement is empty; run the collector first")
+            raise RuntimeError(f"raw.drug_enforcement has no rows for run {pipeline_run_id}; run the collector first")
         clean, rejected = [], []
         for recall_number, payload in raw:
             row, why = clean_record(payload)
             if row:
+                row["recall_number"] = recall_number  # keep the raw key exactly, for the foreign key
                 clean.append(tuple(row[c] for c in COLUMNS) + (pipeline_run_id,))
             else:
                 rejected.append((recall_number, why, pipeline_run_id))
 
-        with conn.transaction():
-            conn.execute("TRUNCATE clean.recalls, clean.rejected_recalls")
+        with conn.transaction():  # replace this run's slice only; other runs stay untouched
+            conn.execute("DELETE FROM clean.recalls WHERE pipeline_run_id = %s", (pipeline_run_id,))
+            conn.execute("DELETE FROM clean.rejected_recalls WHERE pipeline_run_id = %s", (pipeline_run_id,))
             cur = conn.cursor()
             cur.executemany(
                 f"INSERT INTO clean.recalls ({', '.join(COLUMNS)}, pipeline_run_id)"

@@ -3,7 +3,7 @@ import unittest
 from datetime import date
 
 from agents.cleaner import clean_record
-from agents.reviewer import decide
+from agents.reviewer import cohen_kappa, decide, wilson
 
 RAW = {
     "recall_number": "D-0572-2024", "event_id": "94788", "classification": "class ii",
@@ -51,38 +51,52 @@ class CleanerTest(unittest.TestCase):
 
 
 class ReviewerDecideTest(unittest.TestCase):
-    EVENTS = [("STERILITY_MICROBIAL", 30.0), ("CGMP_PROCESS", 20.0)]
+    ALT = [("STERILITY_MICROBIAL", 30.0), ("CGMP_PROCESS", 20.0)]
+    OK = ("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0))
 
     def test_confirmed(self):
-        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), self.EVENTS, 0.9, 8)
+        d = decide(*self.OK, self.ALT, 19, 20)
         self.assertEqual(d["verdict"], "CONFIRMED")
         self.assertIsNone(d["adjusted_value"])
 
     def test_not_reproducible_is_rejected(self):
-        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 28.0), self.EVENTS, 0.9, 8)
+        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 28.0), self.ALT, 19, 20)
         self.assertEqual(d["verdict"], "REJECTED")
 
     def test_unreliable_labels_rejected(self):
-        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), self.EVENTS, 0.5, 8)
-        self.assertEqual(d["verdict"], "REJECTED")
+        self.assertEqual(decide(*self.OK, self.ALT, 10, 20)["verdict"], "REJECTED")
 
-    def test_event_level_leader_changes_is_adjusted(self):
-        events = [("CGMP_PROCESS", 35.0), ("STERILITY_MICROBIAL", 25.0)]
-        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), events, 0.9, 8)
+    def test_leader_change_under_robustness_recount_is_adjusted(self):
+        alt = [("CGMP_PROCESS", 35.0), ("STERILITY_MICROBIAL", 25.0)]
+        d = decide(*self.OK, alt, 19, 20)
         self.assertEqual(d["verdict"], "ADJUSTED")
         self.assertEqual(d["adjusted_value"], 25.0)
 
     def test_large_shift_and_trend_sign_flip_are_adjusted(self):
-        d = decide("top_cause", "STERILITY_MICROBIAL", 40.0, ("STERILITY_MICROBIAL", 40.0), self.EVENTS, 0.9, 8)
+        d = decide("top_cause", "STERILITY_MICROBIAL", 40.0, ("STERILITY_MICROBIAL", 40.0), self.ALT, 19, 20)
         self.assertEqual(d["verdict"], "ADJUSTED")
         d = decide("trend", "STERILITY_MICROBIAL", -2.0, ("STERILITY_MICROBIAL", -2.0),
-                   [("STERILITY_MICROBIAL", 1.5)], 0.9, 8)
+                   [("STERILITY_MICROBIAL", 1.5)], 19, 20)
         self.assertEqual(d["verdict"], "ADJUSTED")
 
-    def test_moderate_agreement_adjusts_and_small_audit_is_ignored(self):
-        args = ("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), self.EVENTS)
-        self.assertEqual(decide(*args, 0.7, 8)["verdict"], "ADJUSTED")
-        self.assertEqual(decide(*args, 0.0, 2)["verdict"], "CONFIRMED")
+    def test_uncertain_agreement_adjusts_and_small_audit_is_ignored(self):
+        # 14/20 = 70%, but its 95% interval reaches down to ~48%
+        self.assertEqual(decide(*self.OK, self.ALT, 14, 20)["verdict"], "ADJUSTED")
+        self.assertEqual(decide(*self.OK, self.ALT, 0, 5)["verdict"], "CONFIRMED")
+
+
+class StatsTest(unittest.TestCase):
+    def test_wilson_interval(self):
+        low, high = wilson(18, 20)
+        self.assertAlmostEqual(low, 0.699, places=3)
+        self.assertAlmostEqual(high, 0.972, places=3)
+        self.assertEqual(wilson(0, 0), (0.0, 1.0))
+
+    def test_cohen_kappa(self):
+        self.assertEqual(cohen_kappa([("A", "A"), ("B", "B")]), 1.0)
+        # observed 0.5, expected 0.5 -> no better than chance
+        self.assertAlmostEqual(cohen_kappa([("A", "A"), ("A", "B"), ("B", "A"), ("B", "B")]), 0.0)
+        self.assertIsNone(cohen_kappa([]))
 
 
 if __name__ == "__main__":

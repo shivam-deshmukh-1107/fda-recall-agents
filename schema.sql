@@ -47,17 +47,21 @@ CREATE TABLE IF NOT EXISTS ops.collector_progress (
 );
 
 -- ---------------------------------------------------------------- raw (COLLECTOR)
+-- Every stage below is keyed by pipeline_run_id: each run is a complete, frozen snapshot,
+-- so an older run's findings can always be re-checked against the data they were built on.
 CREATE TABLE IF NOT EXISTS raw.drug_enforcement (
-    recall_number   TEXT PRIMARY KEY,
+    pipeline_run_id BIGINT NOT NULL REFERENCES ops.pipeline_runs(id),
+    recall_number   TEXT NOT NULL,
     payload         JSONB NOT NULL,           -- the API record, untouched
     query_year      INTEGER NOT NULL,         -- which yearly query returned it
-    pipeline_run_id BIGINT NOT NULL REFERENCES ops.pipeline_runs(id),
-    fetched_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    fetched_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (pipeline_run_id, recall_number)
 );
 
 -- ---------------------------------------------------------------- clean (CLEANER)
 CREATE TABLE IF NOT EXISTS clean.recalls (
-    recall_number          TEXT PRIMARY KEY REFERENCES raw.drug_enforcement(recall_number),
+    pipeline_run_id        BIGINT NOT NULL,
+    recall_number          TEXT NOT NULL,
     event_id               TEXT NOT NULL,
     classification         TEXT NOT NULL CHECK (classification IN ('Class I', 'Class II', 'Class III')),
     severity_rank          SMALLINT NOT NULL CHECK (severity_rank IN (1, 2, 3)),  -- 1 = most serious
@@ -73,20 +77,26 @@ CREATE TABLE IF NOT EXISTS clean.recalls (
     state                  TEXT,
     country                TEXT,
     distribution_pattern   TEXT,
-    pipeline_run_id        BIGINT NOT NULL REFERENCES ops.pipeline_runs(id)
+    PRIMARY KEY (pipeline_run_id, recall_number),
+    FOREIGN KEY (pipeline_run_id, recall_number) REFERENCES raw.drug_enforcement(pipeline_run_id, recall_number)
 );
-CREATE INDEX IF NOT EXISTS idx_clean_reason_hash ON clean.recalls(reason_hash);
-CREATE INDEX IF NOT EXISTS idx_clean_event ON clean.recalls(event_id);
+CREATE INDEX IF NOT EXISTS idx_clean_reason_hash ON clean.recalls(pipeline_run_id, reason_hash);
+CREATE INDEX IF NOT EXISTS idx_clean_event ON clean.recalls(pipeline_run_id, event_id);
 
 CREATE TABLE IF NOT EXISTS clean.rejected_recalls (
-    recall_number   TEXT PRIMARY KEY REFERENCES raw.drug_enforcement(recall_number),
+    pipeline_run_id BIGINT NOT NULL,
+    recall_number   TEXT NOT NULL,
     reject_reason   TEXT NOT NULL,
-    pipeline_run_id BIGINT NOT NULL REFERENCES ops.pipeline_runs(id)
+    PRIMARY KEY (pipeline_run_id, recall_number),
+    FOREIGN KEY (pipeline_run_id, recall_number) REFERENCES raw.drug_enforcement(pipeline_run_id, recall_number)
 );
 
 -- ---------------------------------------------------------------- classified (CLASSIFIER)
+-- One label per distinct reason text per run. A later run copies a label forward
+-- (reused_from_run) only when the text, model and prompt_version all match.
 CREATE TABLE IF NOT EXISTS classified.reason_labels (
-    reason_hash     TEXT PRIMARY KEY,
+    pipeline_run_id BIGINT NOT NULL REFERENCES ops.pipeline_runs(id),
+    reason_hash     TEXT NOT NULL,
     reason_text     TEXT NOT NULL,
     category        TEXT NOT NULL CHECK (category IN (
                         'STERILITY_MICROBIAL', 'CHEMICAL_CONTAMINATION', 'POTENCY_DISSOLUTION',
@@ -96,16 +106,35 @@ CREATE TABLE IF NOT EXISTS classified.reason_labels (
     rationale       TEXT,
     model           TEXT NOT NULL,
     prompt_version  TEXT NOT NULL,
-    pipeline_run_id BIGINT NOT NULL REFERENCES ops.pipeline_runs(id),
-    labelled_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    reused_from_run BIGINT,                   -- NULL = labelled by the LLM in this run
+    labelled_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (pipeline_run_id, reason_hash)
 );
 
--- Read-only join used by the analyst and reviewer.
+-- Read-only views used by the analyst and reviewer. Always filter on pipeline_run_id.
+-- One row per recalled product:
 CREATE OR REPLACE VIEW classified.recalls_labelled AS
-SELECT r.recall_number, r.event_id, r.classification, r.severity_rank, r.report_date,
+SELECT r.pipeline_run_id, r.recall_number, r.event_id, r.classification, r.severity_rank, r.report_date,
        r.report_year, r.recalling_firm, r.reason_for_recall, l.category, l.confidence
 FROM clean.recalls r
-JOIN classified.reason_labels l USING (reason_hash);
+JOIN classified.reason_labels l USING (pipeline_run_id, reason_hash);
+
+-- One row per recall EVENT (the analyst's unit of count). An event's category is the one most of
+-- its products carry (ties: the more serious, then alphabetical); its class is its most serious product's.
+CREATE OR REPLACE VIEW classified.events_labelled AS
+WITH per_category AS (
+    SELECT pipeline_run_id, event_id, category, count(*) AS n, min(severity_rank) AS sev
+    FROM classified.recalls_labelled GROUP BY 1, 2, 3),
+main_category AS (
+    SELECT DISTINCT ON (pipeline_run_id, event_id) pipeline_run_id, event_id, category
+    FROM per_category ORDER BY pipeline_run_id, event_id, n DESC, sev, category)
+SELECT m.pipeline_run_id, m.event_id, m.category,
+       (ARRAY['Class I', 'Class II', 'Class III'])[min(r.severity_rank)] AS classification,
+       min(r.report_year) AS report_year, count(*) AS products,
+       count(DISTINCT r.category) AS categories_in_event, min(r.recalling_firm) AS recalling_firm
+FROM main_category m
+JOIN classified.recalls_labelled r USING (pipeline_run_id, event_id)
+GROUP BY m.pipeline_run_id, m.event_id, m.category;
 
 -- ---------------------------------------------------------------- analysis (ANALYST)
 CREATE TABLE IF NOT EXISTS analysis.findings (
@@ -128,13 +157,15 @@ CREATE TABLE IF NOT EXISTS analysis.findings (
 CREATE TABLE IF NOT EXISTS review.label_audits (
     id              BIGSERIAL PRIMARY KEY,
     pipeline_run_id BIGINT NOT NULL REFERENCES ops.pipeline_runs(id),
-    reason_hash     TEXT NOT NULL REFERENCES classified.reason_labels(reason_hash),
+    reason_hash     TEXT NOT NULL,
     assigned        TEXT NOT NULL,
     judged          TEXT NOT NULL,
     agrees          BOOLEAN NOT NULL,
     judge_note      TEXT,
     model           TEXT NOT NULL,
-    UNIQUE (pipeline_run_id, reason_hash)
+    events_using    INTEGER NOT NULL,         -- recall events whose products carry this text (sampling weight)
+    UNIQUE (pipeline_run_id, reason_hash),
+    FOREIGN KEY (pipeline_run_id, reason_hash) REFERENCES classified.reason_labels(pipeline_run_id, reason_hash)
 );
 
 CREATE TABLE IF NOT EXISTS review.finding_reviews (

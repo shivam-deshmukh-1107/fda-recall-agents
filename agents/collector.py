@@ -68,9 +68,8 @@ def run(pipeline_run_id: int) -> int:
                     conn.cursor().executemany(
                         """INSERT INTO raw.drug_enforcement (recall_number, payload, query_year, pipeline_run_id)
                            VALUES (%s, %s, %s, %s)
-                           ON CONFLICT (recall_number) DO UPDATE
-                           SET payload = EXCLUDED.payload, query_year = EXCLUDED.query_year,
-                               pipeline_run_id = EXCLUDED.pipeline_run_id, fetched_at = now()""",
+                           ON CONFLICT (pipeline_run_id, recall_number) DO UPDATE
+                           SET payload = EXCLUDED.payload, query_year = EXCLUDED.query_year, fetched_at = now()""",
                         [(r["recall_number"], Jsonb(r), year, pipeline_run_id) for r in records],
                     )
                 fetched += len(data.get("results", []))

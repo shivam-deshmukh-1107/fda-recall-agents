@@ -17,9 +17,27 @@ audits those labels.
 |---|---|---|---|
 | collector | openFDA `drug/enforcement.json` | `raw.drug_enforcement` | Pulls every record with `report_date` 2020-2025, one query per year, paged 1,000 at a time, stored as received (JSONB). |
 | cleaner | `raw.*` | `clean.recalls`, `clean.rejected_recalls` | Types and normalizes fields, rejects rows that can't answer the question, and records why. Rules and reasons are at the top of `agents/cleaner.py`. |
-| classifier | `clean.recalls` | `classified.reason_labels` | Gemini assigns each *distinct* reason text one of 10 root-cause categories (enum-constrained JSON, temperature 0). |
-| analyst | `classified.recalls_labelled` | `analysis.findings` | Three findings, each with a number, the exact SQL, the result rows and a plain-English summary. |
-| reviewer | `classified.*`, `analysis.*` | `review.label_audits`, `review.finding_reviews` | Blind re-labelling of a sample by a second model; re-runs each finding's SQL; re-checks it by recall event; marks it CONFIRMED / ADJUSTED / REJECTED with a reason. |
+| classifier | `clean.recalls` | `classified.reason_labels` | Gemini assigns each *distinct* reason text one of 10 root-cause categories (enum-constrained JSON, temperature 0). Labels from an earlier run are reused only if the model and `PROMPT_VERSION` match. |
+| analyst | `classified.events_labelled` | `analysis.findings` | Three findings counted by **recall event**, each with a number, the exact SQL, the result rows and a plain-English summary. |
+| reviewer | `classified.*`, `analysis.*` | `review.label_audits`, `review.finding_reviews` | Blind re-labelling of ~20 texts per category by a second model (agreement with 95% intervals, Cohen's kappa); re-runs each finding's SQL; re-counts it a second way; marks it CONFIRMED / ADJUSTED / REJECTED with a reason. |
+
+Every table from `raw` to `review` is keyed by `pipeline_run_id`, so each run is a frozen snapshot:
+rerunning never changes an earlier run's data, and any run's findings can be re-checked later.
+
+## Key design decisions
+
+- **Count recall events, not products.** openFDA has one record per recalled product; one event (one firm,
+  one problem) can cover up to ~200 products. Counting products let a handful of compounding-pharmacy
+  recalls dominate every share (sterility looked like 31% of recalls but is 12% of events). The analyst
+  counts events; each event takes the category most of its products carry (about 1% of events mix
+  categories) and the class of its most serious product. The reviewer re-counts mixed events under every
+  category they touch to test that choice, and the product-level number is shown for context only.
+- **Per-run snapshots.** All stages write rows keyed by run, so reruns are safe and old results stay
+  reproducible. The classifier copies labels forward from the latest earlier run for unchanged texts, so
+  a rerun costs no LLM calls unless the model or prompt changed.
+- **Label audit sized to be meaningful.** Up to 20 texts per category (about 180), sampled in proportion
+  to how many events use each text, judged blind by a different model. A finding is ADJUSTED when the 95%
+  interval of its category's agreement reaches below 60%, and REJECTED when agreement itself is below 60%.
 
 Root-cause categories: sterility/microbial, chemical impurity/contamination, potency/dissolution,
 other out-of-spec/stability, foreign matter/particulates, CGMP/process & storage, labeling/mix-up,
@@ -48,9 +66,9 @@ streamlit run review_app.py                # review UI at http://localhost:8501
 python export_review.py                    # same review data as JSON files in review_data/
 ```
 
-The review UI reads Postgres live. For each finding it shows the headline number, the reviewer's
-verdict and reason, the event-level recount, label-audit agreement, a chart comparing product and
-event counts per root cause, the largest recall events behind it (linked to openFDA), the exact SQL,
+The review UI reads one run's snapshot from Postgres. For each finding it shows the headline number,
+the reviewer's verdict and reason, the robustness recount, label-audit agreement with its 95% interval,
+a chart comparing event and product counts per root cause, the largest recall events behind it (linked to openFDA), the exact SQL,
 and a "This finding is supported by" list: the table, query, review checks, classifier, openFDA
 source and documentation it rests on, with links to the code at the commit that produced it.
 
@@ -61,8 +79,11 @@ SELECT * FROM ops.pipeline_runs ORDER BY id DESC;
 SELECT agent, attempt, status, rows_written, error FROM ops.agent_runs WHERE pipeline_run_id = 1 ORDER BY id;
 ```
 
-To re-label everything (for example after changing the categories), clear the labels first:
-`TRUNCATE classified.reason_labels CASCADE;`
+To re-label everything (for example after changing the categories), bump `PROMPT_VERSION` in
+`agents/classifier.py`; the next run then labels every text fresh instead of reusing earlier labels.
+
+The schema has no migrations: after changing `schema.sql`, rebuild the database with
+`docker compose down -v` and `docker compose up -d`.
 
 ## Layout
 

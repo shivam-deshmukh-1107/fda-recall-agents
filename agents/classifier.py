@@ -2,7 +2,9 @@
 
 Unit of work is the distinct reason text (reason_hash), not the recall: many products share
 the same wording, so each distinct text is labelled once and every recall inherits it.
-Only unlabelled hashes are sent, so a crashed run resumes where it stopped. Batches go to
+Labels are stored per run. A text already labelled in an earlier run with the same model and
+PROMPT_VERSION is copied forward (bump PROMPT_VERSION after changing the categories to force
+re-labelling). Only unlabelled hashes are sent, so a crashed run resumes where it stopped. Batches go to
 Gemini with a fixed JSON schema (category is an enum) at temperature 0; every batch is
 committed as it returns. Any items the model skips are retried in a second pass.
 
@@ -88,14 +90,34 @@ def classify_batch(texts: list[str]) -> dict[int, Label]:
     return {l.id: l for l in labels if 0 <= l.id < len(texts)}
 
 
-def _pending(conn) -> list[tuple[str, str]]:
+def _pending(conn, run_id: int) -> list[tuple[str, str]]:
     return conn.execute(
         """SELECT DISTINCT ON (r.reason_hash) r.reason_hash, r.reason_for_recall
            FROM clean.recalls r
-           LEFT JOIN classified.reason_labels l USING (reason_hash)
-           WHERE l.reason_hash IS NULL
-           ORDER BY r.reason_hash"""
+           LEFT JOIN classified.reason_labels l
+                  ON l.pipeline_run_id = r.pipeline_run_id AND l.reason_hash = r.reason_hash
+           WHERE r.pipeline_run_id = %s AND l.reason_hash IS NULL
+           ORDER BY r.reason_hash""", (run_id,)
     ).fetchall()
+
+
+def _carry_forward(conn, run_id: int) -> int:
+    """Copy labels from the latest earlier run for texts labelled with the same model and prompt."""
+    with conn.transaction():
+        cur = conn.execute(
+            """INSERT INTO classified.reason_labels
+                   (pipeline_run_id, reason_hash, reason_text, category, confidence, rationale, model,
+                    prompt_version, reused_from_run)
+               SELECT DISTINCT ON (l.reason_hash) %(run)s, l.reason_hash, l.reason_text, l.category, l.confidence,
+                      l.rationale, l.model, l.prompt_version, coalesce(l.reused_from_run, l.pipeline_run_id)
+               FROM classified.reason_labels l
+               WHERE l.pipeline_run_id < %(run)s AND l.model = %(model)s AND l.prompt_version = %(prompt)s
+                 AND l.reason_hash IN (SELECT reason_hash FROM clean.recalls WHERE pipeline_run_id = %(run)s)
+               ORDER BY l.reason_hash, l.pipeline_run_id DESC
+               ON CONFLICT (pipeline_run_id, reason_hash) DO NOTHING""",
+            {"run": run_id, "model": MODEL, "prompt": PROMPT_VERSION},
+        )
+    return cur.rowcount
 
 
 def _label_pass(conn, pending, pipeline_run_id: int) -> int:
@@ -111,15 +133,15 @@ def _label_pass(conn, pending, pipeline_run_id: int) -> int:
                 log.exception("batch failed after retries; its %s items stay pending", len(batch))
                 continue
             rows = [
-                (h, t, labels[i].category, labels[i].confidence, labels[i].rationale[:300],
-                 MODEL, PROMPT_VERSION, pipeline_run_id)
+                (pipeline_run_id, h, t, labels[i].category, labels[i].confidence, labels[i].rationale[:300],
+                 MODEL, PROMPT_VERSION)
                 for i, (h, t) in enumerate(batch) if i in labels
             ]
             with conn.transaction():
                 conn.cursor().executemany(
                     """INSERT INTO classified.reason_labels
-                       (reason_hash, reason_text, category, confidence, rationale, model, prompt_version, pipeline_run_id)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (reason_hash) DO NOTHING""",
+                       (pipeline_run_id, reason_hash, reason_text, category, confidence, rationale, model, prompt_version)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (pipeline_run_id, reason_hash) DO NOTHING""",
                     rows,
                 )
             written += len(rows)
@@ -129,17 +151,19 @@ def _label_pass(conn, pending, pipeline_run_id: int) -> int:
 
 def run(pipeline_run_id: int) -> int:
     with connect(autocommit=True) as conn:
-        total = conn.execute("SELECT count(DISTINCT reason_hash) FROM clean.recalls").fetchone()[0]
+        total = conn.execute("SELECT count(DISTINCT reason_hash) FROM clean.recalls WHERE pipeline_run_id = %s",
+                             (pipeline_run_id,)).fetchone()[0]
         if not total:
-            raise RuntimeError("clean.recalls is empty; run the cleaner first")
-        written = 0
+            raise RuntimeError(f"clean.recalls has no rows for run {pipeline_run_id}; run the cleaner first")
+        written = _carry_forward(conn, pipeline_run_id)
+        log.info("reused %s labels from earlier runs (same model %s, prompt %s)", written, MODEL, PROMPT_VERSION)
         for pass_no in (1, 2):
-            pending = _pending(conn)
+            pending = _pending(conn, pipeline_run_id)
             log.info("pass %s: %s of %s distinct reasons need a label", pass_no, len(pending), total)
             if not pending:
                 break
             written += _label_pass(conn, pending, pipeline_run_id)
-        left = len(_pending(conn))
+        left = len(_pending(conn, pipeline_run_id))
     if left / total > MAX_UNLABELLED_SHARE:
         raise RuntimeError(f"{left} of {total} distinct reasons still unlabelled; re-run to resume")
     if left:

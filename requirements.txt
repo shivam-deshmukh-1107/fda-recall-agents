@@ -2,3 +2,4 @@ google-adk
 psycopg[binary]>=3.2
 python-dotenv
 requests
+streamlit

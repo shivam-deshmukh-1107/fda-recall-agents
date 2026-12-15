@@ -8,6 +8,7 @@ reads its input tables and writes its output tables. Gemini (Vertex AI) labels r
 audits those labels.
 
 - Results: [REPORT.md](REPORT.md) (generated from the database after each successful run)
+- Review UI: `streamlit run review_app.py` (each finding with its verdict, chart, evidence and sources)
 - Design, diagram, retry and recovery: [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ## Agents
@@ -43,7 +44,15 @@ python orchestrator.py                     # full run; writes REPORT.md on succe
 python orchestrator.py --resume 3          # continue failed run 3; finished agents are skipped
 python report.py                           # re-render REPORT.md for the latest succeeded run
 python -m unittest -v                      # unit tests (no DB or LLM needed)
+streamlit run review_app.py                # review UI at http://localhost:8501
+python export_review.py                    # same review data as JSON files in review_data/
 ```
+
+The review UI reads Postgres live. For each finding it shows the headline number, the reviewer's
+verdict and reason, the event-level recount, label-audit agreement, a chart comparing product and
+event counts per root cause, the largest recall events behind it (linked to openFDA), the exact SQL,
+and a "This finding is supported by" list: the table, query, review checks, classifier, openFDA
+source and documentation it rests on, with links to the code at the commit that produced it.
 
 Logs go to the console and `logs/pipeline.log`. Run status is in the database:
 
@@ -64,6 +73,8 @@ agents/*.py         one module per agent, each exposing run(pipeline_run_id) -> 
 llm.py              Gemini on Vertex AI, structured JSON, retries
 db.py, schema.sql   connection + one Postgres schema per stage (raw, clean, classified, analysis, review, ops)
 report.py           REPORT.md from the database
+review_app.py       Streamlit review UI (findings, evidence, attributions)
+export_review.py    review data per run (used by the UI; also exports JSON)
 tests/              unit tests for cleaning rules and reviewer verdict logic
 ```
 

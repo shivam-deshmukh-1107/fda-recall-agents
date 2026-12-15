@@ -7,14 +7,14 @@ The wrapper owns everything an agent should not care about:
 """
 import asyncio
 import logging
-from typing import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable
 
 from google.adk.agents import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import Event
 from google.genai import types
 
-from db import connect
+from core.db import connect
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ def _event(author: str, text: str) -> Event:
 
 
 class PipelineStep(BaseAgent):
+    """An ADK agent that runs one pipeline agent's run() with bookkeeping, retries and resume."""
     run_fn: Callable[[int], int]
     max_attempts: int = 2
     retry_delay_s: float = 10.0
@@ -61,7 +62,8 @@ class PipelineStep(BaseAgent):
                     await asyncio.sleep(self.retry_delay_s)
                     continue
                 conn.execute(
-                    "UPDATE ops.agent_runs SET status = 'succeeded', rows_written = %s, finished_at = now() WHERE id = %s",
+                    "UPDATE ops.agent_runs SET status = 'succeeded', rows_written = %s, finished_at = now()"
+                    " WHERE id = %s",
                     (rows, agent_run_id),
                 )
                 log.info("%s: succeeded, %s rows written", self.name, rows)

@@ -25,7 +25,7 @@ import re
 from collections import Counter
 from datetime import date, datetime
 
-from db import connect
+from core.db import connect
 
 log = logging.getLogger(__name__)
 
@@ -89,6 +89,7 @@ def clean_record(rec: dict) -> tuple[dict | None, str | None]:
 
 
 def run(pipeline_run_id: int) -> int:
+    """Rebuild this run's clean.recalls and clean.rejected_recalls from its raw records."""
     with connect(autocommit=True) as conn:
         raw = conn.execute("SELECT recall_number, payload FROM raw.drug_enforcement WHERE pipeline_run_id = %s",
                            (pipeline_run_id,)).fetchall()
@@ -113,7 +114,8 @@ def run(pipeline_run_id: int) -> int:
                 clean,
             )
             cur.executemany(
-                "INSERT INTO clean.rejected_recalls (recall_number, reject_reason, pipeline_run_id) VALUES (%s, %s, %s)",
+                "INSERT INTO clean.rejected_recalls (recall_number, reject_reason, pipeline_run_id)"
+                " VALUES (%s, %s, %s)",
                 rejected,
             )
     log.info("cleaned %s of %s raw records; rejected: %s", len(clean), len(raw), dict(Counter(r[1] for r in rejected)))

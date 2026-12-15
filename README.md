@@ -96,7 +96,7 @@ Open `.env` and set `GOOGLE_CLOUD_PROJECT` to your project ID. The other values 
 Check that Gemini answers with your settings (it should print a short reply):
 
 ```bash
-python -c "import llm; print(llm._get_client().models.generate_content(model=llm.MODEL, contents='Say ok').text)"
+python -c "from core import llm; print(llm.client().models.generate_content(model=llm.MODEL, contents='Say ok').text)"
 ```
 
 If it prints a `404 NOT_FOUND` error, see [Troubleshooting](#9-troubleshooting).
@@ -142,7 +142,7 @@ Gemini usage per first run is roughly 36 classifier calls and 9 audit calls. Ver
 **Markdown report:** open `REPORT.md`. To rebuild it for the latest run:
 
 ```bash
-python report.py
+python -m reporting.report
 ```
 
 **Review UI (Streamlit):**
@@ -165,7 +165,7 @@ There are also *Label audit* and *Data & pipeline* tabs. The sidebar switches be
 **JSON export** of the same review data, into `review_data/`:
 
 ```bash
-python export_review.py
+python -m reporting.review_data
 ```
 
 ## 9. Troubleshooting
@@ -283,15 +283,24 @@ Full definitions with comments: [schema.sql](schema.sql). Diagram: [ARCHITECTURE
 
 ## Project layout
 
+Entry points sit at the top level; everything they use lives in a package.
+
 ```
-orchestrator.py     ADK SequentialAgent + Runner, run status, --resume
-agents/base.py      PipelineStep: ADK BaseAgent wrapper (attempts, retries, skip-on-resume)
-agents/*.py         one module per agent, each exposing run(pipeline_run_id) -> rows_written
-llm.py              Gemini on Vertex AI, structured JSON output, retries
-db.py, schema.sql   database connection + one PostgreSQL schema per stage
-report.py           writes REPORT.md from the database
-review_app.py       Streamlit review UI (findings, evidence, attributions)
-export_review.py    review data per run (used by the UI; also exports JSON)
-tests/              unit tests
-docker-compose.yml  local PostgreSQL 16
+orchestrator.py            entry point: runs the pipeline (ADK SequentialAgent), records run status, --resume
+review_app.py              entry point: Streamlit review UI
+agents/
+  base.py                  PipelineStep: ADK agent wrapper (attempts, retries, skip-on-resume)
+  collector.py ... reviewer.py   one module per agent, each exposing run(pipeline_run_id) -> rows_written
+core/
+  db.py                    PostgreSQL connection, schema setup, latest run
+  llm.py                   Gemini on Vertex AI: structured JSON output with retries
+reporting/
+  report.py                writes REPORT.md for a run           (python -m reporting.report)
+  review_data.py           review data for the UI; JSON export  (python -m reporting.review_data)
+tests/test_rules.py        unit tests (cleaning rules, verdict logic, statistics)
+schema.sql                 every table and view, one PostgreSQL schema per stage
+docker-compose.yml         local PostgreSQL 16
+pyproject.toml             lint settings (ruff)
 ```
+
+To check code style: `pip install ruff`, then `ruff check .`

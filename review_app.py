@@ -1,14 +1,14 @@
 """Streamlit review UI: each finding with its number, the reviewer's verdict, and what supports it.
 
-Reads one pipeline run's snapshot from PostgreSQL (through export_review.collect, the same code
+Reads one pipeline run's snapshot from PostgreSQL (through reporting.review_data.collect, the same code
 as the JSON export). Run: streamlit run review_app.py
 """
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from db import connect
-from export_review import collect
+from core.db import connect
+from reporting.review_data import collect
 
 st.set_page_config(page_title="FDA recall findings review", layout="wide")
 
@@ -25,6 +25,7 @@ EVIDENCE_TITLE = {1: "Largest recall events behind it", 2: "Largest Class I reca
 
 @st.cache_data(ttl=300)
 def runs() -> list[tuple[int, str]]:
+    """Succeeded runs, newest first, for the sidebar."""
     with connect() as conn:
         return [(r[0], str(r[1])[:16]) for r in conn.execute(
             "SELECT id, finished_at FROM ops.pipeline_runs WHERE status = 'succeeded' ORDER BY id DESC")]
@@ -32,10 +33,12 @@ def runs() -> list[tuple[int, str]]:
 
 @st.cache_data(ttl=300)
 def load(run_id: int) -> dict:
+    """All review data for one run (cached for 5 minutes)."""
     return collect(run_id)
 
 
 def pair_chart(categories: pd.DataFrame, n: int, headline: str) -> alt.Chart:
+    """Grouped bars per category: the finding's event count next to the product count."""
     a, b, title = PAIRS[n]
     df = categories[["category", "events", "products", a, b]].dropna(subset=[a, b], how="all")
     long = df.melt(id_vars=["category", "events", "products"], value_vars=[a, b], var_name="count", value_name="value")
@@ -53,6 +56,7 @@ def pair_chart(categories: pd.DataFrame, n: int, headline: str) -> alt.Chart:
 
 
 def finding_tab(data: dict, f: dict) -> None:
+    """One finding: verdict, numbers, summary, sources, chart, evidence events and SQL."""
     n = f["finding_no"]
     st.subheader(f"Finding {n}: {f['title']}")
     st.markdown(f"**Reviewer verdict:** :{VERDICT_COLOR[f['verdict']]}-badge[{f['verdict']}]")
@@ -105,6 +109,7 @@ def finding_tab(data: dict, f: dict) -> None:
 
 
 def audit_tab(data: dict) -> None:
+    """How good the LLM's categories are: agreement, intervals, kappa and disagreements."""
     meta = data["meta"]
     st.subheader("How good are the LLM's categories?")
     st.write(f"The reviewer drew up to 20 reason texts per category, with probability proportional to how many "
@@ -130,12 +135,14 @@ def audit_tab(data: dict) -> None:
     st.dataframe(pd.crosstab(audits["assigned"], audits["judged"]), use_container_width=True)
     st.markdown("##### Every audited label (disagreements first)")
     st.dataframe(audits, hide_index=True, use_container_width=True,
-                 column_config={"agrees": "Agree?", "reason_text": st.column_config.TextColumn("Reason (FDA text)", width="large"),
+                 column_config={"agrees": "Agree?",
+                                "reason_text": st.column_config.TextColumn("Reason (FDA text)", width="large"),
                                 "assigned": "Classifier said", "judged": "Auditor said",
                                 "events_using": "Events using this text", "judge_note": "Auditor's note"})
 
 
 def data_tab(data: dict) -> None:
+    """Lineage, per-year counts and the run log."""
     meta = data["meta"]
     st.subheader("Where the data came from")
     st.markdown(f"""
@@ -173,6 +180,7 @@ Code: [fda-recall-agents @ {meta['commit'][:7]}](https://github.com/shivam-deshm
 
 
 def main() -> None:
+    """Page layout: run picker, headline, and one tab per finding plus audit and data tabs."""
     available = runs()
     if not available:
         st.error("No succeeded pipeline run in the database yet. Run `python orchestrator.py` first.")
@@ -192,7 +200,7 @@ def main() -> None:
                "cover up to ~200 products, so counting products would let a few large recalls dominate.")
 
     tabs = st.tabs([f"Finding {f['finding_no']}" for f in data["findings"]] + ["Label audit", "Data & pipeline"])
-    for tab, f in zip(tabs, data["findings"]):
+    for tab, f in zip(tabs, data["findings"], strict=False):  # the last two tabs are audit and data
         with tab:
             finding_tab(data, f)
     with tabs[-2]:

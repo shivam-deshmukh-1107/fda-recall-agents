@@ -18,8 +18,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from db import connect
-from llm import MODEL, generate_json
+from core.db import connect
+from core.llm import MODEL, generate_json
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +62,7 @@ Category = Literal[tuple(CATEGORIES)]  # type: ignore[valid-type]
 
 
 class Label(BaseModel):
+    """One classifier answer, as Gemini must return it (category is an enum)."""
     id: int
     category: Category
     confidence: float = Field(ge=0, le=1)
@@ -69,10 +70,12 @@ class Label(BaseModel):
 
 
 def category_guide() -> str:
+    """The category list with definitions, as shown to both the classifier and the auditor."""
     return "\n".join(f"- {name}: {definition}" for name, (_, definition) in CATEGORIES.items())
 
 
 def build_prompt(texts: list[str]) -> str:
+    """The classification prompt for one batch of reason texts, numbered from 0."""
     items = "\n".join(f"{i}. {t[:600]}" for i, t in enumerate(texts))
     return (
         "You classify FDA drug recall reasons into ONE root-cause category.\n"
@@ -86,8 +89,9 @@ def build_prompt(texts: list[str]) -> str:
 
 
 def classify_batch(texts: list[str]) -> dict[int, Label]:
+    """Label one batch; returns {item index: label}. Items the model skipped are simply missing."""
     labels = generate_json(build_prompt(texts), list[Label])
-    return {l.id: l for l in labels if 0 <= l.id < len(texts)}
+    return {label.id: label for label in labels if 0 <= label.id < len(texts)}
 
 
 def _pending(conn, run_id: int) -> list[tuple[str, str]]:
@@ -140,7 +144,8 @@ def _label_pass(conn, pending, pipeline_run_id: int) -> int:
             with conn.transaction():
                 conn.cursor().executemany(
                     """INSERT INTO classified.reason_labels
-                       (pipeline_run_id, reason_hash, reason_text, category, confidence, rationale, model, prompt_version)
+                       (pipeline_run_id, reason_hash, reason_text, category, confidence, rationale,
+                        model, prompt_version)
                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (pipeline_run_id, reason_hash) DO NOTHING""",
                     rows,
                 )
@@ -150,6 +155,7 @@ def _label_pass(conn, pending, pipeline_run_id: int) -> int:
 
 
 def run(pipeline_run_id: int) -> int:
+    """Label every distinct reason text in this run; returns labels written (reused + new)."""
     with connect(autocommit=True) as conn:
         total = conn.execute("SELECT count(DISTINCT reason_hash) FROM clean.recalls WHERE pipeline_run_id = %s",
                              (pipeline_run_id,)).fetchone()[0]

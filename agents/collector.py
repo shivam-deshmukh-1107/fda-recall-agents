@@ -12,7 +12,7 @@ import requests
 from psycopg.types.json import Jsonb
 from tenacity import before_sleep_log, retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from db import connect
+from core.db import connect
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ def _transient(e: BaseException) -> bool:
     reraise=True,
 )
 def fetch_page(year: int, skip: int) -> dict:
+    """One page of one year's records. Retries 429, 5xx and network errors with backoff."""
     resp = requests.get(
         URL,
         params={"search": f"report_date:[{year}0101 TO {year}1231]", "limit": PAGE_SIZE, "skip": skip},
@@ -50,6 +51,7 @@ def fetch_page(year: int, skip: int) -> dict:
 
 
 def run(pipeline_run_id: int) -> int:
+    """Fetch every 2020-2025 record into raw.drug_enforcement for this run; returns records fetched."""
     written = 0
     with connect(autocommit=True) as conn:
         done = {y for (y,) in conn.execute(

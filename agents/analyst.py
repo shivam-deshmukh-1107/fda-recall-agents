@@ -12,12 +12,13 @@ built from the same rows. Summaries are templated, not LLM-written, so every num
 """
 import logging
 from decimal import Decimal
+from typing import NamedTuple
 
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from agents.classifier import CATEGORIES
-from db import connect
+from core.db import connect
 
 log = logging.getLogger(__name__)
 
@@ -69,31 +70,44 @@ SELECT round(100.0 * avg((classification = 'Class I')::int) FILTER (WHERE report
 FROM classified.events_labelled
 WHERE pipeline_run_id = {run}"""
 
-# topic -> (finding_no, title, SQL template, headline column, unit). The reviewer imports this.
+class FindingSpec(NamedTuple):
+    """How one finding is computed. The reviewer and the reporting code read these too."""
+    no: int
+    title: str
+    sql: str     # template with a {run} placeholder; the first row of its result is the headline
+    column: str  # the result column holding the headline number
+    unit: str
+
+
+# One finding per part of the question: why (top_cause), how serious (severity), how it changed (trend).
 FINDINGS = {
-    "top_cause": (1, "Why drugs are recalled: the leading root cause", TOP_CAUSE_SQL, "pct_of_events",
-                  "% of recall events"),
-    "severity": (2, "Which reasons lead to the most serious (Class I) recalls", SEVERITY_SQL, "class_i_pct",
-                 "% of the category's recall events that are Class I"),
-    "trend": (3, "How the mix of reasons changed: 2020-21 vs 2024-25", TREND_SQL, "change_pp",
-              "percentage-point change in share of recall events"),
+    "top_cause": FindingSpec(1, "Why drugs are recalled: the leading root cause", TOP_CAUSE_SQL,
+                             "pct_of_events", "% of recall events"),
+    "severity": FindingSpec(2, "Which reasons lead to the most serious (Class I) recalls", SEVERITY_SQL,
+                            "class_i_pct", "% of the category's recall events that are Class I"),
+    "trend": FindingSpec(3, "How the mix of reasons changed: 2020-21 vs 2024-25", TREND_SQL,
+                         "change_pp", "percentage-point change in share of recall events"),
 }
 
 
 def sql_for(template: str, run_id: int) -> str:
+    """Write the run id into a query template, so the stored SQL re-runs exactly as it ran."""
     return template.format(run=int(run_id))  # int() keeps the stored SQL injection-proof
 
 
 def name(category: str) -> str:
+    """Category label for use mid-sentence: lower-case first letter, except acronyms."""
     label = CATEGORIES[category][0]
     return label if label[:2].isupper() else label[0].lower() + label[1:]  # keep acronyms like CGMP
 
 
 def _plain(rows: list[dict]) -> list[dict]:
+    """Decimal -> float, so rows can be stored as JSON."""
     return [{k: float(v) if isinstance(v, Decimal) else v for k, v in r.items()} for r in rows]
 
 
 def summarize(topic: str, rows: list[dict], class_i_early: float, class_i_late: float, class_i_all: float) -> str:
+    """Plain-English summary built only from the query's own rows (plus the Class I shares)."""
     r = rows
     if topic == "top_cause":
         events, products = sum(x["events"] for x in r), sum(x["products"] for x in r)
@@ -102,7 +116,8 @@ def summarize(topic: str, rows: list[dict], class_i_early: float, class_i_late: 
             f"Of {events:,} US drug recall events reported 2020-2025 (covering {products:,.0f} recalled products), "
             f"the most common root cause was {name(r[0]['category'])}: {r[0]['pct_of_events']}% of events "
             f"({r[0]['events']:,}). Next were {name(r[1]['category'])} ({r[1]['pct_of_events']}%) and "
-            f"{name(r[2]['category'])} ({r[2]['pct_of_events']}%); together the top three account for {top3:.1f}% of events."
+            f"{name(r[2]['category'])} ({r[2]['pct_of_events']}%); "
+            f"together the top three account for {top3:.1f}% of events."
         )
     if topic == "severity":
         biggest = max(r, key=lambda x: x["class_i_events"])
@@ -124,17 +139,18 @@ def summarize(topic: str, rows: list[dict], class_i_early: float, class_i_late: 
 
 
 def run(pipeline_run_id: int) -> int:
+    """Compute the three findings for this run and store them; returns the number of findings written."""
     with connect() as conn:  # one transaction: all three findings or none
         if not conn.execute("SELECT count(*) FROM classified.events_labelled WHERE pipeline_run_id = %s",
                             (pipeline_run_id,)).fetchone()[0]:
             raise RuntimeError(f"no labelled recall events for run {pipeline_run_id}; run the classifier first")
         class_i = [float(v) for v in conn.execute(sql_for(CLASS_I_BY_PERIOD_SQL, pipeline_run_id)).fetchone()]
         cur = conn.cursor(row_factory=dict_row)
-        for topic, (no, title, template, column, unit) in FINDINGS.items():
-            sql = sql_for(template, pipeline_run_id)
+        for topic, spec in FINDINGS.items():
+            sql = sql_for(spec.sql, pipeline_run_id)
             rows = _plain(cur.execute(sql).fetchall())
             if len(rows) < 3:
-                raise RuntimeError(f"finding {no}: query returned {len(rows)} rows, too few to summarize")
+                raise RuntimeError(f"finding {spec.no}: query returned {len(rows)} rows, too few to summarize")
             summary = summarize(topic, rows, *class_i)
             conn.execute(
                 """INSERT INTO analysis.findings (pipeline_run_id, finding_no, topic, title, headline_label,
@@ -144,7 +160,8 @@ def run(pipeline_run_id: int) -> int:
                        headline_label = EXCLUDED.headline_label, headline_value = EXCLUDED.headline_value,
                        headline_unit = EXCLUDED.headline_unit, query = EXCLUDED.query,
                        result = EXCLUDED.result, summary = EXCLUDED.summary""",
-                (pipeline_run_id, no, topic, title, rows[0]["category"], rows[0][column], unit, sql, Jsonb(rows), summary),
+                (pipeline_run_id, spec.no, topic, spec.title, rows[0]["category"], rows[0][spec.column],
+                 spec.unit, sql, Jsonb(rows), summary),
             )
-            log.info("finding %s: %s", no, summary)
+            log.info("finding %s: %s", spec.no, summary)
     return len(FINDINGS)

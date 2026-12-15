@@ -37,7 +37,7 @@ flowchart TB
     C5 <-- "structured JSON, retried" --> GEM2
     C5 -- write --> RV
     ADK -. "status of every run / attempt" .-> OPS
-    RV --> REP["report.py -> REPORT.md"]
+    RV --> REP["reporting/report.py -> REPORT.md<br/>review_app.py (Streamlit)"]
     AN --> REP
 ```
 
@@ -48,9 +48,9 @@ flowchart TB
 | Orchestrator | `orchestrator.py` | Creates or resumes a run in `ops.pipeline_runs`, builds the ADK `SequentialAgent`, runs it with an ADK `Runner`, marks the run succeeded/failed, writes the report. |
 | Step wrapper | `agents/base.py` | `PipelineStep(BaseAgent)`: turns each agent's `run(pipeline_run_id)` into an ADK agent; records each attempt in `ops.agent_runs`; retries; skips steps already done on resume. |
 | Agents | `agents/*.py` | One module each, one public function `run(pipeline_run_id) -> rows_written`. They import nothing from each other except constants (category list, query catalogue). |
-| LLM client | `llm.py` | `generate_json(prompt, schema)`: Gemini via Vertex AI, temperature 0, response forced to a pydantic schema, retried with backoff. |
-| Database | `db.py`, `schema.sql` | Connection helper; one Postgres schema per stage. |
-| Report | `report.py` | Renders `REPORT.md` only from the database. |
+| LLM client | `core/llm.py` | `generate_json(prompt, schema)`: Gemini via Vertex AI, temperature 0, response forced to a pydantic schema, retried with backoff. |
+| Database | `core/db.py`, `schema.sql` | Connection helper; one Postgres schema per stage. |
+| Report and review UI | `reporting/report.py`, `reporting/review_data.py`, `review_app.py` | Render `REPORT.md` and the Streamlit review UI from one run's rows only. |
 
 ## Hand-off contract
 

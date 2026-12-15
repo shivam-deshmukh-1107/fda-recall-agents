@@ -3,12 +3,12 @@
 Reuses the analyst's and reviewer's own SQL, so the UI shows exactly what the agents computed.
 Each file is {"rows": [...], "meta": [...]}; meta carries this script and its input, for provenance.
 
-Usage: python export_review.py [RUN_ID]   (default: latest succeeded run) -> review_data/*.json
+Usage: python -m reporting.review_data [RUN_ID]   (default: latest succeeded run) -> review_data/*.json
 """
 import json
 import subprocess
 import sys
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import quote
@@ -18,10 +18,9 @@ from psycopg.rows import dict_row
 from agents.analyst import FINDINGS, sql_for
 from agents.classifier import CATEGORIES
 from agents.reviewer import ALT_SQL, PRODUCT_SQL, cohen_kappa, wilson
-from db import connect
+from core.db import ROOT, connect, latest_succeeded_run
 
-HERE = Path(__file__).parent
-OUT = HERE / "review_data"
+OUT = ROOT / "review_data"
 REPO = "https://github.com/shivam-deshmukh-1107/fda-recall-agents"
 OPENFDA = "https://api.fda.gov/drug/enforcement.json"
 DOCS_API = "https://open.fda.gov/apis/drug/enforcement/"
@@ -32,13 +31,15 @@ SELECT e.event_id, e.recalling_firm AS firm, e.products, e.report_year, e.classi
        min(r.recall_number) AS example_recall, min(r.reason_for_recall) AS reason
 FROM classified.events_labelled e
 JOIN classified.recalls_labelled r USING (pipeline_run_id, event_id)
-WHERE e.pipeline_run_id = %(run)s AND e.category = %(cat)s AND (%(class_i)s = false OR e.classification = 'Class I')
+WHERE e.pipeline_run_id = %(run)s AND e.category = %(cat)s
+  AND (%(class_i)s = false OR e.classification = 'Class I')
 GROUP BY e.event_id, e.recalling_firm, e.products, e.report_year, e.classification, e.categories_in_event
 ORDER BY e.products DESC, e.event_id
 LIMIT 8"""
 
 
 def plain(v):
+    """Make a database value JSON-friendly (Decimal -> float, dates -> ISO text)."""
     if isinstance(v, Decimal):
         return float(v)
     if isinstance(v, (date, datetime)):
@@ -47,20 +48,24 @@ def plain(v):
 
 
 def rows_of(cur, sql, params=None) -> list[dict]:
+    """Run a query and return its rows as plain dicts."""
     return [{k: plain(v) for k, v in r.items()} for r in cur.execute(sql, params).fetchall()]
 
 
 def pretty(cat: str) -> str:
+    """Readable label for a category code."""
     return CATEGORIES[cat][0]
 
 
 def code_link(path: str, commit: str) -> str:
+    """GitHub link to a file at the exact commit that produced the data."""
     return f"{REPO}/blob/{commit}/{path}"
 
 
 def collect(run_id: int) -> dict:
     """All review datasets for one run's snapshot, as lists of plain dicts. Used by the export and review_app.py."""
-    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, capture_output=True, text=True).stdout.strip() or "main"
+    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    commit = git.stdout.strip() or "main"  # links to code point at the exact commit that produced the data
     p = {"run": run_id}
     with connect() as conn:
         cur = conn.cursor(row_factory=dict_row)
@@ -89,9 +94,10 @@ def collect(run_id: int) -> dict:
 
         # One row per category: every metric the findings, the robustness recount and the product context use.
         cats = {c: {"category": pretty(c), "code": c} for c in CATEGORIES}
-        for topic, (_, _, template, _, _) in FINDINGS.items():
-            for r in rows_of(cur, sql_for(template, run_id)):
+        for spec in FINDINGS.values():
+            for r in rows_of(cur, sql_for(spec.sql, run_id)):
                 cats[r.pop("category")].update(r)
+        # The reviewer's robustness recount and the product-level context, per category.
         for topic, alt_col, prod_col in (("top_cause", "alt_pct_of_events", "product_pct"),
                                          ("severity", "alt_class_i_pct", "product_class_i_pct"),
                                          ("trend", "alt_change_pp", "product_change_pp")):
@@ -103,13 +109,15 @@ def collect(run_id: int) -> dict:
                                         count(*) AS labels_audited
                                  FROM review.label_audits WHERE pipeline_run_id = %(run)s GROUP BY 1""", p):
             low, high = wilson(r["labels_agreed"], r["labels_audited"])
-            cats[r.pop("category")].update(r, label_agreement_pct=round(100 * r["labels_agreed"] / r["labels_audited"]),
+            pct = round(100 * r["labels_agreed"] / r["labels_audited"])
+            cats[r.pop("category")].update(r, label_agreement_pct=pct,
                                            ci95_low_pct=round(100 * low), ci95_high_pct=round(100 * high))
         categories = sorted((c for c in cats.values() if c.get("events")), key=lambda c: -c["events"])
 
         evidence = []
         for f in findings:
-            for r in rows_of(cur, EVIDENCE_SQL, {**p, "cat": f["headline_label"], "class_i": f["topic"] == "severity"}):
+            params = {**p, "cat": f["headline_label"], "class_i": f["topic"] == "severity"}
+            for r in rows_of(cur, EVIDENCE_SQL, params):
                 evidence.append({
                     "finding_no": f["finding_no"], **r,
                     "event_url": f"{OPENFDA}?search=event_id:{quote(r['event_id'])}&limit=100",
@@ -124,7 +132,8 @@ def collect(run_id: int) -> dict:
         kappa = cohen_kappa([(a["assigned"], a["judged"]) for a in audits])
         agreed = sum(a["agrees"] for a in audits)
         low, high = wilson(agreed, len(audits))
-        meta.update(labels_audited=len(audits), labels_agreed=agreed, kappa=None if kappa is None else round(kappa, 3),
+        meta.update(labels_audited=len(audits), labels_agreed=agreed,
+                    kappa=None if kappa is None else round(kappa, 3),
                     ci95_low_pct=round(100 * low), ci95_high_pct=round(100 * high))
         for a in audits:
             a["assigned"], a["judged"] = pretty(a["assigned"]), pretty(a["judged"])
@@ -144,50 +153,60 @@ def collect(run_id: int) -> dict:
         low, high = wilson(f["labels_agreed"] or 0, f["labels_audited"] or 0)
         f["ci95_low_pct"], f["ci95_high_pct"] = round(100 * low), round(100 * high)
 
-    # "This finding is supported by ..." - one row per source behind each finding.
-    attributions = []
-    for f in findings:
-        n = f["finding_no"]
-        add = lambda kind, name, detail, link: attributions.append(
-            {"finding_no": n, "kind": kind, "name": name, "detail": detail, "link": link})
-        add("Data", f"classified.events_labelled, run {run_id} snapshot (PostgreSQL)",
-            f"{meta['events']:,} recall events covering {meta['recalls']:,} recalled products, report dates 2020-2025",
-            code_link("schema.sql", commit))
-        add("Query", f"Analyst query for finding {n} (analysis.findings.query)",
-            f"Headline {f['headline_value']} ({f['headline_unit']}); reviewer re-ran it and got {f['reproduced_value']}",
-            code_link("agents/analyst.py", commit))
-        add("Review check", "Robustness recount: each event under every category its products carry",
-            f"Value {f['alt_value']}" + (f"; adjusted value {f['adjusted_value']}" if f["adjusted_value"] is not None else ""),
-            code_link("agents/reviewer.py", commit))
-        add("Review check", f"Blind label audit by {meta['review_model']}",
-            f"{f['labels_agreed']} of {f['labels_audited']} sampled {f['category']} labels agreed "
-            f"(95% CI {f['ci95_low_pct']}-{f['ci95_high_pct']}%)",
-            code_link("agents/reviewer.py", commit))
-        add("Context", "Same metric counted per recalled product",
-            f"{f['product_value']} (not used for the finding: skewed by large multi-product recalls)",
-            code_link("agents/reviewer.py", commit))
-        add("Evidence", f"Largest recall events in {f['category']}" + (" (Class I only)" if f["topic"] == "severity" else ""),
-            "Listed below with links to each event's records in openFDA", "")
-        add("Classification", f"Root-cause labels by {meta['label_model']}",
-            "Category definitions and prompt", code_link("agents/classifier.py", commit))
-        add("Source", "openFDA Drug Enforcement API",
-            f"report_date 2020-01-01 to 2025-12-31, retrieved {str(meta['fetched_at'])[:10]}",
-            f"{OPENFDA}?search=report_date:[20200101+TO+20251231]&limit=1")
-        add("Docs", "openFDA drug enforcement API documentation", "Field definitions, including classification and event_id", DOCS_API)
-        if f["topic"] == "severity":
-            add("Docs", "FDA: Recalls background and definitions", "What Class I, II and III mean", DOCS_CLASSES)
+    attributions = [row for f in findings for row in supporting_sources(f, meta, run_id, commit)]
 
     return {"meta": {**meta, "run_id": run_id, "commit": commit}, "findings": findings, "categories": categories,
             "evidence": evidence, "attributions": attributions, "label_audits": audits, "yearly": yearly,
             "run_log": runlog}
 
 
+def supporting_sources(f: dict, meta: dict, run_id: int, commit: str) -> list[dict]:
+    """The "This finding is supported by ..." list for one finding: data, query, checks, source, docs."""
+    rows = []
+
+    def add(kind: str, name: str, detail: str, link: str) -> None:
+        rows.append({"finding_no": f["finding_no"], "kind": kind, "name": name, "detail": detail, "link": link})
+
+    adjusted = f"; adjusted value {f['adjusted_value']}" if f["adjusted_value"] is not None else ""
+    add("Data", f"classified.events_labelled, run {run_id} snapshot (PostgreSQL)",
+        f"{meta['events']:,} recall events covering {meta['recalls']:,} recalled products, report dates 2020-2025",
+        code_link("schema.sql", commit))
+    add("Query", f"Analyst query for finding {f['finding_no']} (analysis.findings.query)",
+        f"Headline {f['headline_value']} ({f['headline_unit']}); reviewer re-ran it and got {f['reproduced_value']}",
+        code_link("agents/analyst.py", commit))
+    add("Review check", "Robustness recount: each event under every category its products carry",
+        f"Value {f['alt_value']}{adjusted}", code_link("agents/reviewer.py", commit))
+    add("Review check", f"Blind label audit by {meta['review_model']}",
+        f"{f['labels_agreed']} of {f['labels_audited']} sampled {f['category']} labels agreed "
+        f"(95% CI {f['ci95_low_pct']}-{f['ci95_high_pct']}%)",
+        code_link("agents/reviewer.py", commit))
+    add("Context", "Same metric counted per recalled product",
+        f"{f['product_value']} (not used for the finding: skewed by large multi-product recalls)",
+        code_link("agents/reviewer.py", commit))
+    class_i_only = " (Class I only)" if f["topic"] == "severity" else ""
+    add("Evidence", f"Largest recall events in {f['category']}{class_i_only}",
+        "Listed below with links to each event's records in openFDA", "")
+    add("Classification", f"Root-cause labels by {meta['label_model']}",
+        "Category definitions and prompt", code_link("agents/classifier.py", commit))
+    add("Source", "openFDA Drug Enforcement API",
+        f"report_date 2020-01-01 to 2025-12-31, retrieved {str(meta['fetched_at'])[:10]}",
+        f"{OPENFDA}?search=report_date:[20200101+TO+20251231]&limit=1")
+    add("Docs", "openFDA drug enforcement API documentation",
+        "Field definitions, including classification and event_id", DOCS_API)
+    if f["topic"] == "severity":
+        add("Docs", "FDA: Recalls background and definitions", "What Class I, II and III mean", DOCS_CLASSES)
+    return rows
+
+
 def export(run_id: int) -> list[Path]:
+    """Write the review data for one run to review_data/*.json; returns the files written."""
     data = collect(run_id)
     meta = data.pop("meta")
     provenance = [
-        {"label": "export_review.py", "value": Path(__file__).read_text(encoding="utf-8"), "type": "code", "lang": "python"},
-        {"label": "Input", "value": f"PostgreSQL, pipeline run {run_id} (finished {str(meta['finished_at'])[:16]} UTC), code {meta['commit'][:7]}"},
+        {"label": "reporting/review_data.py", "value": Path(__file__).read_text(encoding="utf-8"),
+         "type": "code", "lang": "python"},
+        {"label": "Input", "value": f"PostgreSQL, pipeline run {run_id} "
+                                    f"(finished {str(meta['finished_at'])[:16]} UTC), code {meta['commit'][:7]}"},
     ]
     OUT.mkdir(exist_ok=True)
     written = []
@@ -199,11 +218,7 @@ def export(run_id: int) -> list[Path]:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        rid = int(sys.argv[1])
-    else:
-        with connect() as c:
-            rid = c.execute("SELECT max(id) FROM ops.pipeline_runs WHERE status = 'succeeded'").fetchone()[0]
-    for p in export(rid):
-        print(p.relative_to(HERE), p.stat().st_size, "bytes")
-    print("exported at", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    rid = int(sys.argv[1]) if len(sys.argv) > 1 else latest_succeeded_run()
+    for path in export(rid):
+        print(path.relative_to(ROOT), path.stat().st_size, "bytes")
+    print("exported at", datetime.now(UTC).isoformat(timespec="seconds"))

@@ -1,6 +1,6 @@
 """Render REPORT.md for one pipeline run, purely from what the agents wrote to Postgres for that run.
 
-Usage: python report.py [RUN_ID]   (default: latest succeeded run)
+Usage: python -m reporting.report [RUN_ID]   (default: latest succeeded run)
 """
 import sys
 from pathlib import Path
@@ -10,9 +10,9 @@ from psycopg.rows import dict_row
 from agents.analyst import FINDINGS
 from agents.classifier import CATEGORIES
 from agents.reviewer import cohen_kappa, wilson
-from db import connect
+from core.db import ROOT, connect, latest_succeeded_run
 
-OUT = Path(__file__).parent / "REPORT.md"
+OUT = ROOT / "REPORT.md"
 
 LIMITATIONS = """\
 - **Unit of count.** openFDA has one record per recalled *product*, and one recall event can cover up to
@@ -33,6 +33,7 @@ LIMITATIONS = """\
 
 
 def table(rows: list[dict], cols: list[str], limit: int | None = None) -> str:
+    """Render rows as a Markdown table (optionally only the first `limit` rows)."""
     rows = rows[:limit] if limit else rows
     out = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in rows:
@@ -41,10 +42,21 @@ def table(rows: list[dict], cols: list[str], limit: int | None = None) -> str:
 
 
 def pretty(rows: list[dict]) -> list[dict]:
+    """Replace category codes with their readable labels."""
     return [{**r, "category": CATEGORIES.get(r.get("category"), (r.get("category"),))[0]} for r in rows]
 
 
+def result_columns(finding: dict) -> list[str]:
+    """Column order for a finding's result table: category, then the headline column, then the rest.
+
+    Needed because jsonb does not keep key order.
+    """
+    headline = FINDINGS[finding["topic"]].column
+    return ["category"] + sorted(set(finding["result"][0]) - {"category"}, key=lambda k: k != headline)
+
+
 def render(run_id: int) -> str:
+    """Build the full REPORT.md text for one run, from that run's rows only."""
     with connect() as conn:
         q = conn.cursor(row_factory=dict_row)
         run = q.execute("SELECT * FROM ops.pipeline_runs WHERE id = %s", (run_id,)).fetchone()
@@ -52,7 +64,8 @@ def render(run_id: int) -> str:
             raise SystemExit(f"no pipeline run {run_id}")
         p = {"run": run_id}
         steps = q.execute(
-            """SELECT agent, attempt, status, rows_written, round(extract(epoch FROM finished_at - started_at)) AS seconds
+            """SELECT agent, attempt, status, rows_written,
+                      round(extract(epoch FROM finished_at - started_at)) AS seconds
                FROM ops.agent_runs WHERE pipeline_run_id = %(run)s ORDER BY id""", p).fetchall()
         counts = q.execute(
             """SELECT (SELECT count(*) FROM raw.drug_enforcement WHERE pipeline_run_id = %(run)s) AS raw,
@@ -61,7 +74,8 @@ def render(run_id: int) -> str:
                       (SELECT count(*) FROM classified.events_labelled WHERE pipeline_run_id = %(run)s) AS events,
                       (SELECT count(*) FILTER (WHERE categories_in_event > 1) FROM classified.events_labelled
                         WHERE pipeline_run_id = %(run)s) AS mixed_events,
-                      (SELECT count(DISTINCT reason_hash) FROM clean.recalls WHERE pipeline_run_id = %(run)s) AS distinct_reasons,
+                      (SELECT count(DISTINCT reason_hash) FROM clean.recalls
+                        WHERE pipeline_run_id = %(run)s) AS distinct_reasons,
                       (SELECT count(*) FROM classified.reason_labels WHERE pipeline_run_id = %(run)s) AS labelled,
                       (SELECT count(*) FROM classified.reason_labels
                         WHERE pipeline_run_id = %(run)s AND reused_from_run IS NOT NULL) AS reused,
@@ -85,7 +99,8 @@ def render(run_id: int) -> str:
             """SELECT assigned, count(*) FILTER (WHERE agrees) AS agreed, count(*) AS audited
                FROM review.label_audits WHERE pipeline_run_id = %(run)s GROUP BY 1""", p)}
         mix_rows = q.execute(
-            """SELECT category, report_year, round(100.0 * count(*) / sum(count(*)) OVER (PARTITION BY report_year), 1) AS pct
+            """SELECT category, report_year,
+                      round(100.0 * count(*) / sum(count(*)) OVER (PARTITION BY report_year), 1) AS pct
                FROM classified.events_labelled WHERE pipeline_run_id = %(run)s GROUP BY 1, 2""", p).fetchall()
         findings = q.execute(
             """SELECT f.*, r.verdict, r.reason AS review_reason, r.adjusted_value, r.checks
@@ -98,7 +113,8 @@ def render(run_id: int) -> str:
         disagreements = q.execute(
             """SELECT left(l.reason_text, 110) AS reason_text, a.assigned, a.judged, a.events_using, a.judge_note
                FROM review.label_audits a JOIN classified.reason_labels l USING (pipeline_run_id, reason_hash)
-               WHERE a.pipeline_run_id = %(run)s AND NOT a.agrees ORDER BY a.events_using DESC LIMIT 15""", p).fetchall()
+               WHERE a.pipeline_run_id = %(run)s AND NOT a.agrees
+               ORDER BY a.events_using DESC LIMIT 15""", p).fetchall()
 
     for c in cats:
         a = agreement.get(c["category"])
@@ -120,8 +136,8 @@ def render(run_id: int) -> str:
 
     L = ["# Why US drugs are recalled, which reasons are most serious, and how that changed (2020-2025)", ""]
     L += [f"Pipeline run **{run_id}** ({run['status']}, finished {str(run['finished_at'] or 'n/a')[:16]} UTC). "
-          f"Source: openFDA drug enforcement API. Generated by `report.py` from this run's snapshot in Postgres; "
-          f"every number below comes from a stored query. Unit of count: the recall **event**.", ""]
+          f"Source: openFDA drug enforcement API. Generated by `reporting/report.py` from this run's snapshot "
+          f"in Postgres; every number below comes from a stored query. Unit of count: the recall **event**.", ""]
     L += ["## Answer in brief", ""]
     for f in findings:
         L.append(f"{f['finding_no']}. **{f['title']}** - {f['summary']}  ")
@@ -130,7 +146,8 @@ def render(run_id: int) -> str:
 
     L += ["## Data", "",
           f"- Raw records collected (report_date 2020-2025): **{counts['raw']:,}**",
-          f"- Clean, analysis-ready recalled products: **{counts['clean']:,}** in **{counts['events']:,}** recall events "
+          f"- Clean, analysis-ready recalled products: **{counts['clean']:,}** "
+          f"in **{counts['events']:,}** recall events "
           f"({counts['mixed_events']} events mix more than one category)",
           f"- Rejected by the cleaner: **{counts['rejected']:,}**"
           + ("".join(f"; {r['reject_reason']}: {r['records']}" for r in rejects) if rejects else ""),
@@ -145,7 +162,8 @@ def render(run_id: int) -> str:
     L += [f"| {label} | {definition} |" for label, definition in CATEGORIES.values()]
     L += ["", "Volume, severity and label reliability per category (agreement = audited labels that an independent "
           "model, not shown the original label, put in the same category; 95% Wilson interval):", "",
-          table(pretty(cats), ["category", "events", "products", "pct_of_events", "class_i_pct", "agreement", "ci95"]), ""]
+          table(pretty(cats), ["category", "events", "products", "pct_of_events", "class_i_pct", "agreement", "ci95"]),
+          ""]
 
     L += ["## Findings", ""]
     for f in findings:
@@ -158,9 +176,7 @@ def render(run_id: int) -> str:
               f"Same metric counted per product instead of per event (context only): "
               f"{checks.get('product_level_value', 'n/a')}.", "",
               "Query:", "", "```sql", f["query"], "```", "",
-              # jsonb does not keep key order: put category first, then the headline column
-              table(pretty(f["result"]), ["category"] + sorted(set(f["result"][0]) - {"category"},
-                                                               key=lambda k: k != FINDINGS[f["topic"]][3]), limit=10), ""]
+              table(pretty(f["result"]), result_columns(f), limit=10), ""]
 
     L += ["## Recall mix by year (% of that year's recall events)", "",
           table(mix_table, ["category"] + [str(y) for y in years]), ""]
@@ -171,7 +187,8 @@ def render(run_id: int) -> str:
           f"events using them, so the audit weighs labels by how much they move the findings.", "",
           f"- Agreement: **{agreed_all}/{len(pairs)} ({100 * agreed_all / max(len(pairs), 1):.1f}%)**, "
           f"95% interval {100 * low_all:.0f}-{100 * high_all:.0f}%",
-          f"- Cohen's kappa (agreement beyond chance): **{kappa:.2f}**" if kappa is not None else "- Cohen's kappa: n/a",
+          f"- Cohen's kappa (agreement beyond chance): **{kappa:.2f}**" if kappa is not None
+          else "- Cohen's kappa: n/a",
           "- Per-category agreement is in the table above; findings whose category's interval reaches below 60% "
           "are marked ADJUSTED by the reviewer.", ""]
     if disagreements:
@@ -184,17 +201,11 @@ def render(run_id: int) -> str:
 
 
 def write(run_id: int) -> Path:
+    """Write REPORT.md for one run and return its path."""
     OUT.write_text(render(run_id), encoding="utf-8")
     return OUT
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        rid = int(sys.argv[1])
-    else:
-        with connect() as c:
-            row = c.execute("SELECT max(id) FROM ops.pipeline_runs WHERE status = 'succeeded'").fetchone()
-        if not row or row[0] is None:
-            raise SystemExit("no succeeded run yet")
-        rid = row[0]
+    rid = int(sys.argv[1]) if len(sys.argv) > 1 else latest_succeeded_run()
     print(f"wrote {write(rid)}")

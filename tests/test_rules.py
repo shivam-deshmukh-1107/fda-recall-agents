@@ -14,6 +14,8 @@ RAW = {
 
 
 class CleanerTest(unittest.TestCase):
+    """Cleaning rules in agents/cleaner.py: normalization and reject reasons."""
+
     def test_valid_record_is_normalized(self):
         row, why = clean_record(RAW)
         self.assertIsNone(why)
@@ -51,6 +53,8 @@ class CleanerTest(unittest.TestCase):
 
 
 class ReviewerDecideTest(unittest.TestCase):
+    """The reviewer's verdict rules: CONFIRMED / ADJUSTED / REJECTED."""
+
     ALT = [("STERILITY_MICROBIAL", 30.0), ("CGMP_PROCESS", 20.0)]
     OK = ("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0))
 
@@ -86,6 +90,8 @@ class ReviewerDecideTest(unittest.TestCase):
 
 
 class StatsTest(unittest.TestCase):
+    """The statistics behind the label audit."""
+
     def test_wilson_interval(self):
         low, high = wilson(18, 20)
         self.assertAlmostEqual(low, 0.699, places=3)

@@ -26,8 +26,8 @@ from pydantic import BaseModel
 
 from agents.analyst import FINDINGS, sql_for
 from agents.classifier import CATEGORIES, Category, category_guide
-from db import connect
-from llm import REVIEW_MODEL, generate_json
+from core.db import connect
+from core.llm import REVIEW_MODEL, generate_json
 
 log = logging.getLogger(__name__)
 
@@ -68,7 +68,8 @@ WITH ev AS (SELECT category, event_id, bool_or(classification = 'Class I') AS cl
 SELECT category, round(100.0 * count(*) FILTER (WHERE class_i) / count(*), 1) AS value
 FROM ev GROUP BY category HAVING count(*) >= 30 ORDER BY value DESC, category""",
     "trend": """\
-WITH ev AS (SELECT DISTINCT category, event_id, report_year IN (2020, 2021) AS early, report_year IN (2024, 2025) AS late
+WITH ev AS (SELECT DISTINCT category, event_id,
+                   report_year IN (2020, 2021) AS early, report_year IN (2024, 2025) AS late
             FROM classified.recalls_labelled WHERE pipeline_run_id = {run}),
 c AS (SELECT category, count(*) FILTER (WHERE early) AS e, count(*) FILTER (WHERE late) AS l FROM ev GROUP BY category)
 SELECT category, round(100.0 * l / sum(l) OVER () - 100.0 * e / sum(e) OVER (), 1) AS value
@@ -94,6 +95,7 @@ FROM c ORDER BY abs(100.0 * l / sum(l) OVER () - 100.0 * e / sum(e) OVER ()) DES
 
 
 class Judgment(BaseModel):
+    """One auditor answer: the category the review model picked, with a short note."""
     id: int
     category: Category
     note: str
@@ -122,6 +124,7 @@ def cohen_kappa(pairs: list[tuple[str, str]]) -> float | None:
 
 
 def judge(texts: list[str]) -> dict[int, Judgment]:
+    """Ask the review model for a category per text, without showing it the classifier's label."""
     items = "\n".join(f"{i}. {t[:600]}" for i, t in enumerate(texts))
     prompt = (
         "You are auditing a classification of FDA drug recall reasons. For each item choose the ONE "
@@ -130,15 +133,23 @@ def judge(texts: list[str]) -> dict[int, Judgment]:
         "most directly creating patient risk. note: at most 12 words.\n"
         f"Return one object per item, id = item number.\n\nItems:\n{items}"
     )
-    return {j.id: j for j in generate_json(prompt, list[Judgment], model=REVIEW_MODEL) if 0 <= j.id < len(texts)}
+    judgments = generate_json(prompt, list[Judgment], model=REVIEW_MODEL)
+    return {j.id: j for j in judgments if 0 <= j.id < len(texts)}
 
 
 def audit_labels(conn, run_id: int) -> int:
-    sample = conn.execute(SAMPLE_SQL, {"seed": str(run_id), "run": run_id, "per_category": AUDIT_PER_CATEGORY}).fetchall()
+    """Judge this run's label sample in parallel batches; each batch is committed as it returns.
+
+    Texts already audited in this run are left out of the sample, so a resumed reviewer picks up
+    where it stopped. Returns the number of audit rows written.
+    """
+    params = {"seed": str(run_id), "run": run_id, "per_category": AUDIT_PER_CATEGORY}
+    sample = conn.execute(SAMPLE_SQL, params).fetchall()  # rows: (reason_hash, text, assigned, events)
     batches = [sample[i:i + JUDGE_BATCH] for i in range(0, len(sample), JUDGE_BATCH)]
     written = 0
     with ThreadPoolExecutor(JUDGE_WORKERS) as pool:
-        for n, (batch, verdicts) in enumerate(zip(batches, pool.map(lambda b: judge([t for _, t, _, _ in b]), batches)), 1):
+        results = pool.map(lambda b: judge([text for _, text, _, _ in b]), batches)
+        for n, (batch, verdicts) in enumerate(zip(batches, results, strict=True), 1):
             rows = [
                 (run_id, h, assigned, verdicts[k].category, verdicts[k].category == assigned,
                  verdicts[k].note[:300], REVIEW_MODEL, events)
@@ -148,7 +159,8 @@ def audit_labels(conn, run_id: int) -> int:
                 conn.cursor().executemany(
                     """INSERT INTO review.label_audits
                        (pipeline_run_id, reason_hash, assigned, judged, agrees, judge_note, model, events_using)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (pipeline_run_id, reason_hash) DO NOTHING""",
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (pipeline_run_id, reason_hash) DO NOTHING""",
                     rows,
                 )
             written += len(rows)
@@ -177,7 +189,8 @@ def decide(topic: str, label: str, value: float, reproduced: tuple[str, float] |
         if agreed / audited < MIN_AGREEMENT:
             rejects.append(f"only {ci}, so the category's counts are unreliable")
         elif low < MIN_AGREEMENT:
-            adjusts.append(f"{ci}; the true agreement could be below {MIN_AGREEMENT:.0%}, so treat the number as approximate")
+            adjusts.append(f"{ci}; the true agreement could be below {MIN_AGREEMENT:.0%}, "
+                           "so treat the number as approximate")
         else:
             notes.append(ci)
     else:
@@ -199,10 +212,12 @@ def decide(topic: str, label: str, value: float, reproduced: tuple[str, float] |
 
     verdict = "REJECTED" if rejects else "ADJUSTED" if adjusts else "CONFIRMED"
     reason = "; ".join(rejects + adjusts + notes)
-    return {"verdict": verdict, "reason": reason[0].upper() + reason[1:] + ".", "adjusted_value": adjusted, "checks": checks}
+    reason = reason[0].upper() + reason[1:] + "."
+    return {"verdict": verdict, "reason": reason, "adjusted_value": adjusted, "checks": checks}
 
 
 def run(pipeline_run_id: int) -> int:
+    """Audit labels, then review each finding; returns audit rows plus reviews written."""
     with connect(autocommit=True) as conn:
         findings = conn.cursor(row_factory=dict_row).execute(
             "SELECT * FROM analysis.findings WHERE pipeline_run_id = %s ORDER BY finding_no", (pipeline_run_id,)
@@ -219,7 +234,7 @@ def run(pipeline_run_id: int) -> int:
         log.info("label audit: %s labels, kappa %.2f", len(pairs), cohen_kappa(pairs) or 0)
 
         for f in findings:
-            topic, column = f["topic"], FINDINGS[f["topic"]][3]
+            topic, column = f["topic"], FINDINGS[f["topic"]].column
             with conn.transaction():
                 conn.execute("SET TRANSACTION READ ONLY")
                 first = conn.cursor(row_factory=dict_row).execute(f["query"]).fetchone()
@@ -230,12 +245,14 @@ def run(pipeline_run_id: int) -> int:
             d = decide(topic, f["headline_label"], float(f["headline_value"]), reproduced, alt_rows, k, n)
             d["checks"]["product_level_value"] = product.get(f["headline_label"])  # context only
             conn.execute(
-                """INSERT INTO review.finding_reviews (finding_id, verdict, reason, reproduced_value, adjusted_value, checks)
+                """INSERT INTO review.finding_reviews
+                       (finding_id, verdict, reason, reproduced_value, adjusted_value, checks)
                    VALUES (%s, %s, %s, %s, %s, %s)
                    ON CONFLICT (finding_id) DO UPDATE SET verdict = EXCLUDED.verdict, reason = EXCLUDED.reason,
                        reproduced_value = EXCLUDED.reproduced_value, adjusted_value = EXCLUDED.adjusted_value,
                        checks = EXCLUDED.checks, created_at = now()""",
-                (f["id"], d["verdict"], d["reason"], reproduced[1] if reproduced else None, d["adjusted_value"], Jsonb(d["checks"])),
+                (f["id"], d["verdict"], d["reason"], reproduced[1] if reproduced else None,
+                 d["adjusted_value"], Jsonb(d["checks"])),
             )
             log.info("finding %s: %s - %s", f["finding_no"], d["verdict"], d["reason"])
     return audited + len(findings)

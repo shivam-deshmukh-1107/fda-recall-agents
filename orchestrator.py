@@ -18,16 +18,17 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-import report
 from agents import analyst, classifier, cleaner, collector, reviewer
 from agents.base import PipelineStep
-from db import connect, init_schema
+from core.db import connect, init_schema
+from reporting import report
 
 log = logging.getLogger("orchestrator")
 APP = "fda_recall_pipeline"
 
 
 def setup_logging() -> None:
+    """Log to the console and logs/pipeline.log; quiet the HTTP and SDK loggers."""
     logs = Path(__file__).parent / "logs"
     logs.mkdir(exist_ok=True)
     logging.basicConfig(
@@ -40,6 +41,11 @@ def setup_logging() -> None:
 
 
 def build_pipeline() -> SequentialAgent:
+    """The five agents, in order, as one ADK SequentialAgent.
+
+    The order is the readiness contract: SequentialAgent starts an agent only after the previous one
+    has finished (and recorded 'succeeded' in ops.agent_runs); an exception stops the whole sequence.
+    """
     steps = [
         (collector, "Pulls openFDA drug recalls (2020-2025) into raw.*"),
         (cleaner, "Builds analysis-ready clean.* from raw.*"),
@@ -54,6 +60,7 @@ def build_pipeline() -> SequentialAgent:
 
 
 async def execute(run_id: int) -> None:
+    """Run the pipeline through an ADK Runner. Only the run id goes into session state."""
     sessions = InMemorySessionService()
     await sessions.create_session(app_name=APP, user_id="orchestrator", session_id=str(run_id),
                                   state={"pipeline_run_id": run_id})
@@ -65,6 +72,7 @@ async def execute(run_id: int) -> None:
 
 
 def main() -> int:
+    """Start or resume a run, record its outcome in ops.pipeline_runs, and write REPORT.md."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--resume", type=int, metavar="RUN_ID", help="continue a failed run")
     args = parser.parse_args()

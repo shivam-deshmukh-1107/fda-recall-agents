@@ -1,0 +1,9 @@
+# Lint settings only; dependencies are in requirements.txt.
+# Run: pip install ruff && ruff check .
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["review_data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "I", "D101", "D103"]

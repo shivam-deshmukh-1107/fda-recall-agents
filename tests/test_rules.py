@@ -1,0 +1,89 @@
+"""Unit tests for the pure decision logic (no DB, no LLM).  Run: python -m unittest -v"""
+import unittest
+from datetime import date
+
+from agents.cleaner import clean_record
+from agents.reviewer import decide
+
+RAW = {
+    "recall_number": "D-0572-2024", "event_id": "94788", "classification": "class ii",
+    "report_date": "20240710", "recall_initiation_date": "20240620",
+    "reason_for_recall": "  CGMP   deviations\n", "recalling_firm": " Little Moon Essentials LLC ",
+    "state": "FL", "country": "United States", "status": "Ongoing", "distribution_pattern": "N/A",
+}
+
+
+class CleanerTest(unittest.TestCase):
+    def test_valid_record_is_normalized(self):
+        row, why = clean_record(RAW)
+        self.assertIsNone(why)
+        self.assertEqual(row["classification"], "Class II")
+        self.assertEqual(row["severity_rank"], 2)
+        self.assertEqual(row["report_date"], date(2024, 7, 10))
+        self.assertEqual(row["report_year"], 2024)
+        self.assertEqual(row["reason_for_recall"], "CGMP deviations")
+        self.assertEqual(row["recalling_firm"], "Little Moon Essentials LLC")
+        self.assertIsNone(row["distribution_pattern"])
+
+    def test_same_reason_different_case_shares_hash(self):
+        a, _ = clean_record(RAW)
+        b, _ = clean_record({**RAW, "reason_for_recall": "cgmp deviations"})
+        self.assertEqual(a["reason_hash"], b["reason_hash"])
+
+    def test_rejections(self):
+        cases = {
+            "invalid classification": {"classification": "Not Yet Classified"},
+            "unparseable report_date": {"report_date": "2024-07-10"},
+            "report_date outside 2020-2025": {"report_date": "20191231"},
+            "missing reason_for_recall": {"reason_for_recall": "   "},
+            "missing event_id": {"event_id": None},
+        }
+        for expected, change in cases.items():
+            with self.subTest(expected):
+                row, why = clean_record({**RAW, **change})
+                self.assertIsNone(row)
+                self.assertEqual(why, expected)
+
+    def test_bad_initiation_date_is_nulled_not_rejected(self):
+        row, why = clean_record({**RAW, "recall_initiation_date": "bogus"})
+        self.assertIsNone(why)
+        self.assertIsNone(row["recall_initiation_date"])
+
+
+class ReviewerDecideTest(unittest.TestCase):
+    EVENTS = [("STERILITY_MICROBIAL", 30.0), ("CGMP_PROCESS", 20.0)]
+
+    def test_confirmed(self):
+        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), self.EVENTS, 0.9, 8)
+        self.assertEqual(d["verdict"], "CONFIRMED")
+        self.assertIsNone(d["adjusted_value"])
+
+    def test_not_reproducible_is_rejected(self):
+        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 28.0), self.EVENTS, 0.9, 8)
+        self.assertEqual(d["verdict"], "REJECTED")
+
+    def test_unreliable_labels_rejected(self):
+        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), self.EVENTS, 0.5, 8)
+        self.assertEqual(d["verdict"], "REJECTED")
+
+    def test_event_level_leader_changes_is_adjusted(self):
+        events = [("CGMP_PROCESS", 35.0), ("STERILITY_MICROBIAL", 25.0)]
+        d = decide("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), events, 0.9, 8)
+        self.assertEqual(d["verdict"], "ADJUSTED")
+        self.assertEqual(d["adjusted_value"], 25.0)
+
+    def test_large_shift_and_trend_sign_flip_are_adjusted(self):
+        d = decide("top_cause", "STERILITY_MICROBIAL", 40.0, ("STERILITY_MICROBIAL", 40.0), self.EVENTS, 0.9, 8)
+        self.assertEqual(d["verdict"], "ADJUSTED")
+        d = decide("trend", "STERILITY_MICROBIAL", -2.0, ("STERILITY_MICROBIAL", -2.0),
+                   [("STERILITY_MICROBIAL", 1.5)], 0.9, 8)
+        self.assertEqual(d["verdict"], "ADJUSTED")
+
+    def test_moderate_agreement_adjusts_and_small_audit_is_ignored(self):
+        args = ("top_cause", "STERILITY_MICROBIAL", 31.0, ("STERILITY_MICROBIAL", 31.0), self.EVENTS)
+        self.assertEqual(decide(*args, 0.7, 8)["verdict"], "ADJUSTED")
+        self.assertEqual(decide(*args, 0.0, 2)["verdict"], "CONFIRMED")
+
+
+if __name__ == "__main__":
+    unittest.main()
